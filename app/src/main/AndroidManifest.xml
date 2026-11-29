@@ -4,10 +4,12 @@
 
     <!-- Permiso para conectar con Firebase (Internet) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Permiso para detectar cortes de Internet y activar modo offline (Paso 5) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Permisos clásicos de Bluetooth -->
-    <uses-permission android:name="android.permission.BLUETOOTH" />
-    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+    <!-- Permisos clásicos de Bluetooth (limitados hasta Android 11 para compatibilidad) -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
 
     <!-- Permiso de ubicación para rastreo de hardware Bluetooth -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -18,6 +20,9 @@
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s" />
+
+    <!-- Soporte BLE sin bloquear celulares que no lo tengan -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
     <application
         android:allowBackup="true"

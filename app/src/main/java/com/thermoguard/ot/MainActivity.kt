@@ -42,9 +42,9 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -188,6 +188,13 @@ class MainActivity : ComponentActivity() {
     private val uuidProyecto = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val listaDispositivos = mutableStateListOf<BluetoothDevice>()
 
+    // Motor BLE y Almacenamiento Offline (Unidad 3 - Pasos 3, 4, 5 y 6)
+    private lateinit var bleManager: BleArduinoManager
+    private lateinit var offlineManager: OfflineStorageManager
+
+    // Sesión activa (ISO/IEC 27000 - Control de Acceso)
+    private var usuarioAutenticado = mutableStateOf<String?>(null)
+
     private var temperaturaRecibida = mutableStateOf("--")
     private var estadoAlarma = mutableStateOf(false)
     private var sonidoAlarma: Ringtone? = null
@@ -202,6 +209,22 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Debes aceptar los permisos de Bluetooth para continuar.", Toast.LENGTH_LONG).show()
         }
     }
+
+    // Permisos BLE compatibles con Android 8 a 15
+    private val solicitarPermisosBle = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permisos ->
+        val todosConcedidos = permisos.values.all { it }
+        if (todosConcedidos) {
+            if (bluetoothAdapter?.isEnabled == true) {
+                bleManager.iniciarEscaneo()
+            } else {
+                encenderAntena()
+                Toast.makeText(this, "Activa el Bluetooth y toca Conectar R4 nuevamente.", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            Toast.makeText(this, "Se requieren permisos de Bluetooth para enlazar con el Arduino UNO R4.", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val solicitarBluetooth = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -209,6 +232,16 @@ class MainActivity : ComponentActivity() {
 
         val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = bluetoothManager.adapter
+
+        // Inicializa almacenamiento offline y lo enlaza al receptor BLE del Arduino UNO R4
+        offlineManager = OfflineStorageManager(this)
+        bleManager = BleArduinoManager(this) { tempArduino ->
+            offlineManager.guardarLectura(
+                temperatura = tempArduino,
+                origen = "ARDUINO_UNO_R4",
+                usuario = usuarioAutenticado.value ?: "desconocido"
+            )
+        }
 
         val uri: Uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
         sonidoAlarma = RingtoneManager.getRingtone(applicationContext, uri)
@@ -223,6 +256,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Si volvió el Internet mientras la app estaba en segundo plano, sincroniza pendientes
+        if (::offlineManager.isInitialized) {
+            offlineManager.sincronizarPendientes()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        desconexionSeguraTotal()
+    }
+
+    // Asegura la desconexión limpia (BLE + Bluetooth clásico + alarma)
+    private fun desconexionSeguraTotal() {
+        if (::bleManager.isInitialized) {
+            bleManager.desconectar()
+        }
+        cerrarConexiones()
+    }
+
+    private fun iniciarConexionBleConPermisos() {
+        val permisosNecesarios = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+        val faltantes = permisosNecesarios.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (faltantes.isNotEmpty()) {
+            solicitarPermisosBle.launch(faltantes.toTypedArray())
+        } else if (bluetoothAdapter?.isEnabled == false) {
+            encenderAntena()
+            Toast.makeText(this, "Activa el Bluetooth y toca Conectar R4 nuevamente.", Toast.LENGTH_SHORT).show()
+        } else {
+            bleManager.iniciarEscaneo()
+        }
+    }
+
     fun evaluarYGuardarTemperatura(temperatura: Int) {
         val db = FirebaseFirestore.getInstance()
         val estadoActual = when {
@@ -234,6 +309,7 @@ class MainActivity : ComponentActivity() {
         val datosAlerta = hashMapOf(
             "temperatura" to temperatura,
             "estado" to estadoActual,
+            "usuario" to (usuarioAutenticado.value ?: "desconocido"),
             "hora" to System.currentTimeMillis().toString()
         )
 
@@ -250,10 +326,27 @@ class MainActivity : ComponentActivity() {
     fun PantallaPrincipal() {
         val rolSeleccionado = remember { mutableStateOf("NINGUNO") }
 
+        // Control de Acceso: si no hay sesión, obliga a pasar por Login
+        if (usuarioAutenticado.value == null) {
+            LoginScreen(onLoginExitoso = { correo ->
+                usuarioAutenticado.value = correo
+                rolSeleccionado.value = "NINGUNO"
+                offlineManager.sincronizarPendientes()
+            })
+            return
+        }
+
         when (rolSeleccionado.value) {
             "NINGUNO" -> MenuSeleccionRol(
+                usuario = usuarioAutenticado.value ?: "",
+                onArduinoClick = { rolSeleccionado.value = "ARDUINO" },
                 onSensorClick = { rolSeleccionado.value = "SENSOR" },
-                onSupervisorClick = { rolSeleccionado.value = "SUPERVISOR" }
+                onSupervisorClick = { rolSeleccionado.value = "SUPERVISOR" },
+                onCerrarSesionClick = {
+                    desconexionSeguraTotal()
+                    usuarioAutenticado.value = null
+                    Toast.makeText(this, "Sesión cerrada y Bluetooth desconectado de forma segura.", Toast.LENGTH_SHORT).show()
+                }
             )
             "SENSOR" -> PantallaEmisorSensor(onVolverClick = {
                 cerrarConexiones()
@@ -263,11 +356,26 @@ class MainActivity : ComponentActivity() {
                 cerrarConexiones()
                 rolSeleccionado.value = "NINGUNO"
             })
+            "ARDUINO" -> ControlArduinoScreen(
+                bleManager = bleManager,
+                offlineManager = offlineManager,
+                onSolicitarPermisos = { iniciarConexionBleConPermisos() },
+                onVolverClick = {
+                    bleManager.desconectar()
+                    rolSeleccionado.value = "NINGUNO"
+                }
+            )
         }
     }
 
     @Composable
-    fun MenuSeleccionRol(onSensorClick: () -> Unit, onSupervisorClick: () -> Unit) {
+    fun MenuSeleccionRol(
+        usuario: String,
+        onArduinoClick: () -> Unit,
+        onSensorClick: () -> Unit,
+        onSupervisorClick: () -> Unit,
+        onCerrarSesionClick: () -> Unit
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -289,20 +397,32 @@ class MainActivity : ComponentActivity() {
                     painter = painterResource(id = R.drawable.logo_thermoguard),
                     contentDescription = "Logo ThermoGuard OT",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxWidth().height(170.dp)
+                    modifier = Modifier.fillMaxWidth().height(150.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
-            Text(text = "Monitoreo de cadena de frío", fontSize = 13.sp, color = TG.TextoSecundario, letterSpacing = 1.sp, textAlign = TextAlign.Center)
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(text = "Sesión activa: $usuario", fontSize = 11.sp, fontFamily = FuenteDatos, color = TG.Verde)
+            Spacer(modifier = Modifier.height(22.dp))
             Text(text = "Elige tu rol en esta unidad", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TG.TextoPrimario, modifier = Modifier.fillMaxWidth())
             Spacer(modifier = Modifier.height(12.dp))
 
+            TarjetaRol(titulo = "Arduino UNO R4", descripcion = "Unidad 3 · sensores, actuadores y control BLE", colorAcento = TG.Verde, onClick = onArduinoClick)
+            Spacer(modifier = Modifier.height(14.dp))
             TarjetaRol(titulo = "Sensor", descripcion = "Carnicería · envía la temperatura por Bluetooth", colorAcento = TG.Cian, onClick = onSensorClick)
             Spacer(modifier = Modifier.height(14.dp))
             TarjetaRol(titulo = "Supervisor", descripcion = "Recepción · recibe lecturas y alarmas", colorAcento = TG.Rojo, onClick = onSupervisorClick)
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(24.dp))
+
+            BotonIndustrial(
+                texto = "Cerrar sesión (Desconexión segura)",
+                onClick = onCerrarSesionClick,
+                modifier = Modifier.fillMaxWidth(),
+                tipo = TipoBoton.FANTASMA,
+                alto = 48.dp
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
             Text(text = "Rango seguro: 0 °C a 4 °C", fontSize = 12.sp, fontFamily = FuenteDatos, color = TG.TextoTenue)
         }
     }
@@ -584,6 +704,7 @@ class MainActivity : ComponentActivity() {
                                     db.collection("alertas").add(mapOf(
                                         "temperatura" to temperaturaNumerica,
                                         "estado" to "ALERTA_TEMPERATURA",
+                                        "usuario" to (usuarioAutenticado.value ?: "desconocido"),
                                         "hora" to System.currentTimeMillis().toString()
                                     ))
                                 } else {
